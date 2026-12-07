@@ -10,7 +10,7 @@ use crate::context::load_context;
 use crate::mention_set::MentionSet;
 use crate::{
     AgentPanel,
-    buffer_codegen::{BufferCodegen, CodegenAlternative, CodegenEvent},
+    buffer_codegen::{BufferCodegen, CodegenEvent},
     inline_prompt_editor::{CodegenStatus, InlineAssistId, PromptEditor, PromptEditorEvent},
     terminal_inline_assistant::TerminalInlineAssistant,
 };
@@ -35,15 +35,15 @@ use editor::{
 use fs::Fs;
 use futures::{FutureExt, channel::mpsc};
 use gpui::{
-    App, Context, Entity, Focusable, Global, HighlightStyle, Subscription, Task, UpdateGlobal,
-    WeakEntity, Window, point,
+    App, Context, Entity, Focusable, Global, HighlightStyle, Subscription, Task, TaskExt,
+    UpdateGlobal, WeakEntity, Window, point,
 };
 use language::{Buffer, Point, Selection, TransactionId};
-use language_model::{ConfigurationError, ConfiguredModel, LanguageModelRegistry};
+use language_model::{ConfigurationError, LanguageModelRegistry};
 use multi_buffer::MultiBufferRow;
 use parking_lot::Mutex;
 use project::{DisableAiSettings, Project};
-use prompt_store::{PromptBuilder, PromptStore};
+use prompt_store::PromptBuilder;
 use settings::{Settings, SettingsStore};
 
 use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
@@ -90,7 +90,6 @@ pub struct InlineAssistant {
     assists: HashMap<InlineAssistId, InlineAssist>,
     assists_by_editor: HashMap<WeakEntity<Editor>, EditorInlineAssists>,
     assist_groups: HashMap<InlineAssistGroupId, InlineAssistGroup>,
-    confirmed_assists: HashMap<InlineAssistId, Entity<CodegenAlternative>>,
     prompt_history: VecDeque<String>,
     prompt_builder: Arc<PromptBuilder>,
     fs: Arc<dyn Fs>,
@@ -107,7 +106,6 @@ impl InlineAssistant {
             assists: HashMap::default(),
             assists_by_editor: HashMap::default(),
             assist_groups: HashMap::default(),
-            confirmed_assists: HashMap::default(),
             prompt_history: VecDeque::default(),
             prompt_builder,
             fs,
@@ -228,7 +226,6 @@ impl InlineAssistant {
         };
         let agent_panel = agent_panel.read(cx);
 
-        let prompt_store = agent_panel.prompt_store().as_ref().cloned();
         let thread_store = agent_panel.thread_store().clone();
 
         let handle_assist =
@@ -240,7 +237,6 @@ impl InlineAssistant {
                             cx.entity().downgrade(),
                             workspace.project().downgrade(),
                             thread_store,
-                            prompt_store,
                             action.prompt.clone(),
                             window,
                             cx,
@@ -254,7 +250,6 @@ impl InlineAssistant {
                             cx.entity().downgrade(),
                             workspace.project().downgrade(),
                             thread_store,
-                            prompt_store,
                             action.prompt.clone(),
                             window,
                             cx,
@@ -381,9 +376,9 @@ impl InlineAssistant {
                 continue;
             }
 
-            let latest_selection = newest_selection.get_or_insert_with(|| selection.clone());
+            let latest_selection = newest_selection.get_or_insert_with(|| selection);
             if selection.id > latest_selection.id {
-                *latest_selection = selection.clone();
+                *latest_selection = selection;
             }
             selections.push(selection);
         }
@@ -410,13 +405,13 @@ impl InlineAssistant {
                     "Assistant Invoked",
                     kind = "inline",
                     phase = "invoked",
-                    model = model.model.telemetry_id(),
-                    model_provider = model.provider.id().to_string(),
+                    model = model.telemetry_id(),
+                    model_provider = model.provider_id().to_string(),
                     language_name = buffer.language().map(|language| language.name().to_proto())
                 );
 
                 report_anthropic_event(
-                    &model.model,
+                    &model,
                     AnthropicEventData {
                         completion_type: AnthropicCompletionType::Editor,
                         event: AnthropicEventType::Invoked,
@@ -437,7 +432,6 @@ impl InlineAssistant {
         workspace: WeakEntity<Workspace>,
         project: WeakEntity<Project>,
         thread_store: Entity<ThreadStore>,
-        prompt_store: Option<Entity<PromptStore>>,
         initial_prompt: Option<String>,
         window: &mut Window,
         codegen_ranges: &[Range<Anchor>],
@@ -483,7 +477,6 @@ impl InlineAssistant {
                     session_id,
                     self.fs.clone(),
                     thread_store.clone(),
-                    prompt_store.clone(),
                     project.clone(),
                     workspace.clone(),
                     window,
@@ -574,7 +567,6 @@ impl InlineAssistant {
         workspace: WeakEntity<Workspace>,
         project: WeakEntity<Project>,
         thread_store: Entity<ThreadStore>,
-        prompt_store: Option<Entity<PromptStore>>,
         initial_prompt: Option<String>,
         window: &mut Window,
         cx: &mut App,
@@ -592,7 +584,6 @@ impl InlineAssistant {
             workspace,
             project,
             thread_store,
-            prompt_store,
             initial_prompt,
             window,
             &codegen_ranges,
@@ -997,8 +988,8 @@ impl InlineAssistant {
                 let codegen = assist.codegen.read(cx);
                 let session_id = codegen.session_id();
                 let message_id = active_alternative.read(cx).message_id.clone();
-                let model_telemetry_id = model.model.telemetry_id();
-                let model_provider_id = model.model.provider_id().to_string();
+                let model_telemetry_id = model.telemetry_id();
+                let model_provider_id = model.provider_id().to_string();
 
                 let (phase, event_type, anthropic_event_type) = if undo {
                     (
@@ -1026,7 +1017,7 @@ impl InlineAssistant {
                 );
 
                 report_anthropic_event(
-                    &model.model,
+                    &model,
                     AnthropicEventData {
                         completion_type: AnthropicCompletionType::Editor,
                         event: anthropic_event_type,
@@ -1039,8 +1030,6 @@ impl InlineAssistant {
 
             if undo {
                 assist.codegen.update(cx, |codegen, cx| codegen.undo(cx));
-            } else {
-                self.confirmed_assists.insert(assist_id, active_alternative);
             }
         }
     }
@@ -1252,9 +1241,7 @@ impl InlineAssistant {
             self.prompt_history.pop_front();
         }
 
-        let Some(ConfiguredModel { model, .. }) =
-            LanguageModelRegistry::read_global(cx).inline_assistant_model()
-        else {
+        let Some(model) = LanguageModelRegistry::read_global(cx).inline_assistant_model() else {
             return;
         };
 
@@ -1361,7 +1348,7 @@ impl InlineAssistant {
             for row_range in inserted_row_ranges {
                 editor.highlight_rows::<InlineAssist>(
                     row_range,
-                    cx.theme().status().info_background,
+                    |cx| cx.theme().status().info_background,
                     Default::default(),
                     cx,
                 );
@@ -1387,6 +1374,11 @@ impl InlineAssistant {
         let old_snapshot = codegen.snapshot(cx);
         let old_buffer = codegen.old_buffer(cx);
         let deleted_row_ranges = codegen.diff(cx).deleted_row_ranges.clone();
+        let removed_lines = Some((old_buffer.entity_id(), deleted_row_ranges.clone()));
+        if decorations.removed_lines == removed_lines {
+            return;
+        }
+        decorations.removed_lines = removed_lines;
 
         editor.update(cx, |editor, cx| {
             let old_blocks = mem::take(&mut decorations.removed_line_block_ids);
@@ -1425,12 +1417,12 @@ impl InlineAssistant {
                     editor.set_show_gutter(false, cx);
                     editor.set_offset_content(false, cx);
                     editor.disable_mouse_wheel_zoom();
-                    editor.scroll_manager.set_forbid_vertical_scroll(true);
+                    editor.set_forbid_vertical_scroll(true);
                     editor.set_read_only(true);
                     editor.set_show_edit_predictions(Some(false), window, cx);
                     editor.highlight_rows::<DeletedLines>(
                         Anchor::Min..Anchor::Max,
-                        cx.theme().status().deleted_background,
+                        |cx| cx.theme().status().deleted_background,
                         Default::default(),
                         cx,
                     );
@@ -1483,6 +1475,13 @@ impl InlineAssistant {
             return Some(InlineAssistTarget::Terminal(terminal_view));
         }
 
+        if let Some(agent_panel) = workspace.panel::<AgentPanel>(cx)
+            && let Some(terminal_view) = agent_panel.read(cx).visible_terminal_view().cloned()
+            && terminal_view.focus_handle(cx).contains_focused(window, cx)
+        {
+            return Some(InlineAssistTarget::Terminal(terminal_view));
+        }
+
         if let Some(workspace_editor) = workspace
             .active_item(cx)
             .and_then(|item| item.act_as::<Editor>(cx))
@@ -1509,7 +1508,7 @@ impl InlineAssistant {
         &mut self,
         assist_id: InlineAssistId,
         cx: &mut App,
-    ) -> Option<Entity<CodegenAlternative>> {
+    ) -> Option<Entity<crate::buffer_codegen::CodegenAlternative>> {
         self.assists.get(&assist_id).map(|inline_assist| {
             inline_assist
                 .codegen
@@ -1665,6 +1664,7 @@ impl InlineAssist {
                 prompt_block_id,
                 prompt_editor: prompt_editor.clone(),
                 removed_line_block_ids: Default::default(),
+                removed_lines: None,
                 model_explanation: Some(tool_description_block_id),
                 end_block_id,
             }),
@@ -1769,6 +1769,7 @@ struct InlineAssistDecorations {
     prompt_block_id: CustomBlockId,
     prompt_editor: Entity<PromptEditor<BufferCodegen>>,
     removed_line_block_ids: HashSet<CustomBlockId>,
+    removed_lines: Option<(gpui::EntityId, Vec<(Anchor, std::ops::RangeInclusive<u32>)>)>,
     model_explanation: Option<CustomBlockId>,
     end_block_id: CustomBlockId,
 }
@@ -1915,7 +1916,6 @@ pub mod evals {
                         workspace.downgrade(),
                         project.downgrade(),
                         thread_store,
-                        None,
                         Some(prompt),
                         window,
                         cx,
@@ -2160,5 +2160,98 @@ pub mod evals {
                 o
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_test;
+    use fs::FakeFs;
+    use gpui::TestAppContext;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use util::path;
+    use workspace::{MultiWorkspace, OpenOptions, SERIALIZATION_THROTTLE_TIME, SaveIntent};
+
+    #[gpui::test]
+    async fn test_accepted_assist_releases_buffer(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "a.rs": "fn main() {}\n" }))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.update(|_, cx| {
+            let prompt_builder = Arc::new(PromptBuilder::new(None).unwrap());
+            cx.set_global(InlineAssistant::new(fs.clone(), prompt_builder));
+        });
+
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/a.rs")),
+                    OpenOptions::default(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        let buffer = editor.read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).as_singleton().unwrap().downgrade()
+        });
+        let thread_store = cx.update(|_, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let assist_id = cx.update(|window, cx| {
+            InlineAssistant::update_global(cx, |assistant, cx| {
+                let assist_id = assistant
+                    .assist(
+                        &editor,
+                        workspace.downgrade(),
+                        project.downgrade(),
+                        thread_store,
+                        Some("delete".into()),
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                assistant.start_assist(assist_id, window, cx);
+                assist_id
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            InlineAssistant::update_global(cx, |assistant, cx| {
+                let decorations = assistant.assists[&assist_id].decorations.as_ref().unwrap();
+                let block_ids = decorations.removed_line_block_ids.clone();
+                assert_eq!(block_ids.len(), 1);
+                assistant.update_editor_blocks(&editor, assist_id, window, cx);
+                let decorations = assistant.assists[&assist_id].decorations.as_ref().unwrap();
+                assert_eq!(decorations.removed_line_block_ids, block_ids);
+                assistant.finish_assist(assist_id, false, window, cx);
+            })
+        });
+        drop(editor);
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.active_pane().update(cx, |pane, cx| {
+                    pane.close_items(window, cx, SaveIntent::Skip, &|_| true)
+                })
+            })
+            .await
+            .unwrap();
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        cx.update(|_, _| {});
+
+        assert!(buffer.upgrade().is_none());
     }
 }

@@ -15,14 +15,14 @@ Zed includes a built-in terminal emulator that supports multiple terminal instan
 | Open new terminal       | `Ctrl+~`        | `Ctrl+~`        |
 | Open terminal in center | Command palette | Command palette |
 
-You can also open a terminal from the command palette with `terminal panel: toggle` or `workspace: new terminal`.
+You can also open a terminal from the command palette with {#action terminal_panel::Toggle} or {#action workspace::NewTerminal}.
 
 ### Terminal Panel vs Center Terminal
 
 Terminals can open in two locations:
 
 - **Terminal Panel** — Docked at the bottom (default), left, or right of the workspace. Toggle with `` Ctrl+` ``.
-- **Center Pane** — Opens as a regular tab alongside your files. Use `workspace: new center terminal` from the command palette.
+- **Center Pane** — Opens as a regular tab alongside your files. Use {#action workspace::NewCenterTerminal} from the command palette.
 
 ## Working with Multiple Terminals
 
@@ -239,6 +239,24 @@ Search terminal content with `Cmd+F` (macOS) or `Ctrl+Shift+F` (Linux/Windows). 
 
 Toggle vi-style navigation in the terminal with `Ctrl+Shift+Space`. This allows you to navigate and select text using vi keybindings.
 
+## Open Output in Editor
+
+Two terminal context menu entries move text into a new editor buffer, where your normal keybindings and vi mode work:
+
+- **Open Output in Editor** copies the whole terminal buffer, including scrollback.
+- **Open Selection in Editor** copies just the selected text. It only appears when something is selected.
+
+Neither action has a default keybinding. To add one:
+
+```json [keymap]
+{
+  "context": "Terminal",
+  "bindings": {
+    "ctrl-shift-o": "terminal::OpenOutputInEditor"
+  }
+}
+```
+
 ## Clear Terminal
 
 Clear the terminal screen:
@@ -281,6 +299,16 @@ Common formats recognized:
 - `src/main.rs:42` — Opens at line 42
 - `src/main.rs:42:10` — Opens at line 42, column 10
 - `File "script.py", line 10` — Python tracebacks
+
+By default, `Cmd+Click`/`Ctrl+Click` opens links even when the running application has enabled mouse reporting (e.g. vim with `mouse=a`, htop). If you prefer those clicks to be forwarded to the application instead, disable `open_links_in_mouse_mode`; links can then still be opened with `Shift+Cmd+Click` (`Shift+Ctrl+Click`):
+
+```json
+{
+  "terminal": {
+    "open_links_in_mouse_mode": false
+  }
+}
+```
 
 ## Panel Configuration
 

@@ -1,5 +1,4 @@
 use collections::HashMap;
-use command_palette;
 use editor::{CompletionProvider, Editor};
 use fuzzy::StringMatchCandidate;
 use gpui::{Context, Entity, SharedString, Window};
@@ -102,10 +101,12 @@ impl CompletionProvider for ActionCompletionProvider {
                         documentation: None,
                         source: project::CompletionSource::Custom,
                         icon_path: None,
+                        icon_color: None,
                         match_start: None,
                         snippet_deduplication_key: None,
                         insert_text_mode: None,
                         confirm: None,
+                        group: None,
                     }
                 })
                 .collect();

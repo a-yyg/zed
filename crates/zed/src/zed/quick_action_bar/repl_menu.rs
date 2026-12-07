@@ -1,4 +1,5 @@
 use gpui::ElementId;
+use gpui::TaskExt;
 use gpui::{AnyElement, Entity};
 use picker::Picker;
 use repl::{
@@ -111,7 +112,7 @@ impl QuickActionBar {
                             .custom_row(move |_window, _cx| {
                                 h_flex()
                                     .child(
-                                        Label::new(status.clone().to_string())
+                                        Label::new(status.to_string())
                                             .size(LabelSize::Small)
                                             .color(Color::Muted),
                                     )
@@ -343,7 +344,7 @@ impl QuickActionBar {
                         .child(
                             div()
                                 .overflow_x_hidden()
-                                .flex_grow()
+                                .flex_grow_1()
                                 .whitespace_nowrap()
                                 .child(
                                     Label::new(if let Some(name) = current_kernel_name {

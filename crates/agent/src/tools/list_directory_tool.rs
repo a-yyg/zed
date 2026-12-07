@@ -2,24 +2,27 @@ use super::tool_permissions::{
     ResolvedProjectPath, authorize_symlink_access, canonicalize_worktree_roots,
     resolve_project_path,
 };
-use crate::{AgentTool, ToolCallEventStream, ToolInput};
-use agent_client_protocol::schema as acp;
+use crate::{AgentTool, GlobalSkillFiles, ToolCallEventStream, ToolInput};
+use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result, anyhow};
-use gpui::{App, Entity, SharedString, Task};
+use gpui::{App, AsyncApp, Entity, SharedString, Task};
 use project::{Project, ProjectPath, WorktreeSettings};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::Settings;
 use std::fmt::Write;
+use std::path::Path;
 use std::sync::Arc;
 use util::markdown::MarkdownInlineCode;
 
 /// Lists files and directories in a given path. Prefer the `grep` or `find_path` tools when searching the codebase.
+///
+/// The only supported path outside the project is `~/.agents/skills` or a descendant, for global agent skills.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ListDirectoryToolInput {
     /// The fully-qualified path of the directory to list in the project.
     ///
-    /// This path should never be absolute, and the first component of the path should always be a root directory in a project.
+    /// This path should never be absolute, and the first component of the path should always be a root directory in a project, unless it's a global agent skill directory under `~/.agents/skills`.
     ///
     /// <example>
     /// If the project has the following root directories:
@@ -38,6 +41,10 @@ pub struct ListDirectoryToolInput {
     ///
     /// If you wanna list contents in the directory `foo/baz`, you should use the path `foo/baz`.
     /// </example>
+    ///
+    /// <example>
+    /// To list a global agent skill directory, you may provide a path under `~/.agents/skills`, such as `~/.agents/skills/my-skill`.
+    /// </example>
     pub path: String,
 }
 
@@ -48,6 +55,45 @@ pub struct ListDirectoryTool {
 impl ListDirectoryTool {
     pub fn new(project: Entity<Project>) -> Self {
         Self { project }
+    }
+
+    /// List the contents of a directory under the global skills tree, which
+    /// is outside any worktree.
+    async fn list_global_skill_directory(
+        canonical_path: &Path,
+        global_skill_files: &GlobalSkillFiles,
+        input_path: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<String, String> {
+        let entries = global_skill_files
+            .list_directory(canonical_path, cx)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let mut folders = Vec::new();
+        let mut files = Vec::new();
+        for entry in entries {
+            let display = entry.path.to_string_lossy().into_owned();
+            if entry.is_dir {
+                folders.push(display);
+            } else {
+                files.push(display);
+            }
+        }
+        folders.sort();
+        files.sort();
+
+        let mut output = String::new();
+        if !folders.is_empty() {
+            writeln!(output, "# Folders:\n{}", folders.join("\n")).unwrap();
+        }
+        if !files.is_empty() {
+            writeln!(output, "\n# Files:\n{}", files.join("\n")).unwrap();
+        }
+        if output.is_empty() {
+            writeln!(output, "{input_path} is empty.").unwrap();
+        }
+        Ok(output)
     }
 
     fn build_directory_output(
@@ -180,6 +226,23 @@ impl AgentTool for ListDirectoryTool {
             }
 
             let fs = project.read_with(cx, |project, _cx| project.fs().clone());
+
+            // Fast path: a global skill resource lives outside any worktree, so
+            // standard project-path resolution would refuse it. If the path
+            // expands and resolves under the global skills tree, list it directly.
+            let global_skill_files = cx.update(|cx| GlobalSkillFiles::for_project(&project, cx));
+            if let Some(skill_path) = global_skill_files
+                .resolve(Path::new(&input.path), cx)
+                .await
+            {
+                return Self::list_global_skill_directory(
+                    &skill_path,
+                    &global_skill_files,
+                    &input.path,
+                    cx,
+                )
+                .await;
+            }
             let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
 
             let (project_path, symlink_canonical_target) =
@@ -199,21 +262,21 @@ impl AgentTool for ListDirectoryTool {
                 let worktree = project
                     .worktree_for_id(project_path.worktree_id, cx)
                     .with_context(|| {
-                        format!("{} is not in a known worktree", &input.path)
+                        format!("{} is not in a known worktree", input.path)
                     })?;
 
                 let global_settings = WorktreeSettings::get_global(cx);
                 if global_settings.is_path_excluded(&project_path.path) {
                     anyhow::bail!(
                         "Cannot list directory because its path matches the user's global `file_scan_exclusions` setting: {}",
-                        &input.path
+                        input.path
                     );
                 }
 
                 if global_settings.is_path_private(&project_path.path) {
                     anyhow::bail!(
                         "Cannot list directory because its path matches the user's global `private_files` setting: {}",
-                        &input.path
+                        input.path
                     );
                 }
 
@@ -221,14 +284,14 @@ impl AgentTool for ListDirectoryTool {
                 if worktree_settings.is_path_excluded(&project_path.path) {
                     anyhow::bail!(
                         "Cannot list directory because its path matches the user's worktree `file_scan_exclusions` setting: {}",
-                        &input.path
+                        input.path
                     );
                 }
 
                 if worktree_settings.is_path_private(&project_path.path) {
                     anyhow::bail!(
                         "Cannot list directory because its path matches the user's worktree `private_paths` setting: {}",
-                        &input.path
+                        input.path
                     );
                 }
 
@@ -272,7 +335,7 @@ mod tests {
     use indoc::indoc;
     use project::{FakeFs, Project};
     use serde_json::json;
-    use settings::SettingsStore;
+    use settings::{SettingsStore, SplicingVec};
     use std::path::PathBuf;
     use util::path;
 
@@ -508,11 +571,11 @@ mod tests {
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {
-                    settings.project.worktree.file_scan_exclusions = Some(vec![
+                    settings.project.worktree.file_scan_exclusions = Some(SplicingVec::from(vec![
                         "**/.secretdir".to_string(),
                         "**/.mymetadata".to_string(),
                         "**/.hidden_subdir".to_string(),
-                    ]);
+                    ]));
                     settings.project.worktree.private_files = Some(
                         vec![
                             "**/.mysecrets".to_string(),
@@ -670,8 +733,10 @@ mod tests {
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {
-                    settings.project.worktree.file_scan_exclusions =
-                        Some(vec!["**/.git".to_string(), "**/node_modules".to_string()]);
+                    settings.project.worktree.file_scan_exclusions = Some(SplicingVec::from(vec![
+                        "**/.git".to_string(),
+                        "**/node_modules".to_string(),
+                    ]));
                     settings.project.worktree.private_files =
                         Some(vec!["**/.env".to_string()].into());
                 });
@@ -840,7 +905,11 @@ mod tests {
         });
 
         let auth = event_rx.expect_authorization().await;
-        let title = auth.tool_call.fields.title.as_deref().unwrap_or("");
+        let title = auth
+            .tool_call
+            .title
+            .value()
+            .expect("expected authorization title");
         assert!(
             title.contains("points outside the project"),
             "Authorization title should mention symlink escape, got: {title}",
@@ -1089,6 +1158,95 @@ mod tests {
                 Ok(Ok(crate::thread::ThreadEvent::ToolCallAuthorization(_)))
             ),
             "No authorization should be requested for intra-project symlinks",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_list_global_skill_directory(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+
+        let skill_dir = agent_skills::global_skills_dir().join("my-skill");
+        fs.create_dir(&skill_dir).await.unwrap();
+        fs.insert_file(
+            skill_dir.join("SKILL.md"),
+            b"---\nname: my-skill\ndescription: x\n---\nbody".to_vec(),
+        )
+        .await;
+        fs.insert_file(skill_dir.join("rubric.md"), b"# rubric".to_vec())
+            .await;
+        fs.create_dir(&skill_dir.join("scripts")).await.unwrap();
+        fs.insert_file(skill_dir.join("scripts/run.py"), b"print('hi')".to_vec())
+            .await;
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let tool = Arc::new(ListDirectoryTool::new(project));
+
+        let input = ListDirectoryToolInput {
+            path: skill_dir.to_string_lossy().into_owned(),
+        };
+        let output = cx
+            .update(|cx| {
+                tool.run(
+                    ToolInput::resolved(input),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        // Output should include both the file siblings of SKILL.md and the
+        // nested resource directory — listed by their absolute paths.
+        assert!(
+            output.contains("# Folders:"),
+            "expected folders section: {output}"
+        );
+        assert!(
+            output.contains("scripts"),
+            "expected nested directory: {output}"
+        );
+        assert!(
+            output.contains("SKILL.md"),
+            "expected SKILL.md to appear: {output}"
+        );
+        assert!(
+            output.contains("rubric.md"),
+            "expected rubric.md to appear: {output}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_list_outside_skills_dir_still_rejected(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        fs.create_dir(path!("/etc").as_ref()).await.unwrap();
+        fs.insert_file(path!("/etc/secret"), b"top secret".to_vec())
+            .await;
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let tool = Arc::new(ListDirectoryTool::new(project));
+
+        let input = ListDirectoryToolInput {
+            path: path!("/etc").to_string(),
+        };
+        let result = cx
+            .update(|cx| {
+                tool.run(
+                    ToolInput::resolved(input),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(
+            result.is_err(),
+            "path outside skills dir should be rejected"
         );
     }
 }

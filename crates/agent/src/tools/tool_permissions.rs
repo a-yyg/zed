@@ -1,19 +1,24 @@
 use crate::{
-    Thread, ToolCallEventStream, ToolPermissionContext, ToolPermissionDecision,
-    decide_permission_for_path,
+    GlobalSkillFiles, Thread, ToolCallEventStream, ToolPermissionContext, ToolPermissionDecision,
+    decide_permission_for_path, path_matches_always_confirm,
+};
+use agent_client_protocol::v2::schema as acp;
+use agent_skills::{
+    canonical_global_skills_dir, canonicalize_with_ancestors, is_agents_skills_path,
 };
 use anyhow::{Result, anyhow};
 use fs::Fs;
 use gpui::{App, Entity, Task, WeakEntity};
 use project::{Project, ProjectPath};
 use settings::Settings;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use util::paths::component_matches_ignore_ascii_case;
 
 pub enum SensitiveSettingsKind {
     Local,
     Global,
+    AgentSkills,
 }
 
 /// Result of resolving a path within the project with symlink safety checks.
@@ -59,73 +64,105 @@ pub async fn canonicalize_worktree_roots<C: gpui::AppContext>(
     canonical_roots
 }
 
-/// Walks up ancestors of `path` to find the deepest one that exists on disk and
-/// can be canonicalized, then reattaches the remaining suffix components.
-///
-/// This is needed for paths where the leaf (or intermediate directories) don't
-/// exist yet but an ancestor may be a symlink. For example, when creating
-/// `.zed/settings.json` where `.zed` is a symlink to an external directory.
-///
-/// Note: intermediate directories *can* be symlinks (not just leaf entries),
-/// so we must walk the full ancestor chain. For example:
-///   `ln -s /external/config /project/.zed`
-/// makes `.zed` an intermediate symlink directory.
-async fn canonicalize_with_ancestors(path: &Path, fs: &dyn Fs) -> Option<PathBuf> {
-    let mut current: Option<&Path> = Some(path);
-    let mut suffix_components = Vec::new();
-    loop {
-        match current {
-            Some(ancestor) => match fs.canonicalize(ancestor).await {
-                Ok(canonical) => {
-                    let mut result = canonical;
-                    for component in suffix_components.into_iter().rev() {
-                        result.push(component);
-                    }
-                    return Some(result);
-                }
-                Err(_) => {
-                    if let Some(file_name) = ancestor.file_name() {
-                        suffix_components.push(file_name.to_os_string());
-                    }
-                    current = ancestor.parent();
-                }
-            },
-            None => return None,
-        }
-    }
-}
-
 fn is_within_any_worktree(canonical_path: &Path, canonical_worktree_roots: &[PathBuf]) -> bool {
     canonical_worktree_roots
         .iter()
         .any(|root| canonical_path.starts_with(root))
 }
 
-/// Returns the kind of sensitive settings location this path targets, if any:
-/// either inside a `.zed/` local-settings directory or inside the global config dir.
-pub async fn sensitive_settings_kind(path: &Path, fs: &dyn Fs) -> Option<SensitiveSettingsKind> {
+/// The kind for a path that resolved into the project's global skills. Only
+/// the machine the skills are on can resolve a path into them, so
+/// [`sensitive_settings_kind`], which looks on this machine, can miss a remote
+/// one.
+pub fn global_skill_settings_kind(
+    global_skill_path: Option<&PathBuf>,
+) -> Option<SensitiveSettingsKind> {
+    global_skill_path.map(|_| SensitiveSettingsKind::AgentSkills)
+}
+
+/// Returns the kind of sensitive settings or agent skills location this path targets, if any:
+/// either inside a `.zed/` local-settings directory, inside `.agents/skills/`, or inside
+/// the global config dir.
+///
+/// `canonical_worktree_roots` should be the result of
+/// [`canonicalize_worktree_roots`]; it's used to re-check the local
+/// `.zed/` and `.agents/skills/` protections against the canonical form
+/// of `path`, which catches two classes of bypass that the raw-component
+/// scan misses:
+///
+///   1. `..` traversal, e.g. `.agents/foo/../skills/SKILL.md`. The raw
+///      components are `[.agents, foo, .., skills, SKILL.md]`, so the
+///      consecutive-pair match in [`is_agents_skills_path`] fails.
+///   2. Intra-project symlinks, e.g. a symlink `safe -> .zed` followed
+///      by `safe/settings.json`. `resolve_project_path` correctly classes
+///      this as *not* a symlink escape (it stays inside the project), so
+///      the raw-path check is our only line of defense and it doesn't see
+///      `.zed` either.
+///
+/// After canonicalizing we strip the matching worktree root before
+/// re-scanning components, so that a worktree literally rooted at a path
+/// like `~/projects/.zed/foo` doesn't classify every file inside it as
+/// `.zed/` local-settings — only files that have `.zed` (or
+/// `.agents/skills`) inside the worktree are flagged.
+pub async fn sensitive_settings_kind(
+    path: &Path,
+    canonical_worktree_roots: &[PathBuf],
+    fs: &dyn Fs,
+) -> Option<SensitiveSettingsKind> {
     let local_settings_folder = paths::local_settings_folder_name();
+
+    // Fast path: scan the raw path components before any I/O. Covers the
+    // common case where the agent passes a path that literally contains
+    // `.zed/` or `.agents/skills/`.
     if path.components().any(|component| {
-        component.as_os_str() == <_ as AsRef<OsStr>>::as_ref(&local_settings_folder)
+        component_matches_ignore_ascii_case(component.as_os_str(), local_settings_folder)
     }) {
         return Some(SensitiveSettingsKind::Local);
     }
 
+    if is_agents_skills_path(path) {
+        return Some(SensitiveSettingsKind::AgentSkills);
+    }
+
     if let Some(canonical_path) = canonicalize_with_ancestors(path, fs).await {
-        let config_dir = fs
-            .canonicalize(paths::config_dir())
-            .await
-            .unwrap_or_else(|_| paths::config_dir().to_path_buf());
-        if canonical_path.starts_with(&config_dir) {
-            return Some(SensitiveSettingsKind::Global);
+        // Re-check the local protections against the canonical path,
+        // restricted to within the project's worktrees, to catch `..`
+        // and intra-project-symlink bypasses (see doc comment above).
+        for root in canonical_worktree_roots {
+            let Ok(relative) = canonical_path.strip_prefix(root) else {
+                continue;
+            };
+
+            if relative.components().any(|component| {
+                component_matches_ignore_ascii_case(component.as_os_str(), local_settings_folder)
+            }) {
+                return Some(SensitiveSettingsKind::Local);
+            }
+            if is_agents_skills_path(relative) {
+                return Some(SensitiveSettingsKind::AgentSkills);
+            }
+
+            // The canonical path can only live inside one worktree, so
+            // stop after the first match.
+            break;
+        }
+
+        if let Some(canonical_skills_dir) = canonical_global_skills_dir(fs).await {
+            if canonical_path.starts_with(&canonical_skills_dir) {
+                return Some(SensitiveSettingsKind::AgentSkills);
+            }
+        }
+
+        if let Some(canonical_config_dir) =
+            canonicalize_with_ancestors(paths::config_dir(), fs).await
+        {
+            if canonical_path.starts_with(&canonical_config_dir) {
+                return Some(SensitiveSettingsKind::Global);
+            }
         }
     }
 
     None
-}
-
-pub async fn is_sensitive_settings_path(path: &Path, fs: &dyn Fs) -> bool {
-    sensitive_settings_kind(path, fs).await.is_some()
 }
 
 /// Resolves a path within the project, checking for symlink escapes.
@@ -268,6 +305,11 @@ pub fn authorize_with_sensitive_settings(
         Some(SensitiveSettingsKind::Global) => {
             event_stream.authorize_always_prompt(format!("{title} (settings)"), context, cx)
         }
+        Some(SensitiveSettingsKind::AgentSkills) => event_stream.authorize_always_prompt(
+            format!("{title} (agent skills)"),
+            context.for_agent_skills(),
+            cx,
+        ),
         None => event_stream.authorize(title, context, cx),
     }
 }
@@ -306,20 +348,6 @@ pub fn authorize_symlink_escapes(
     );
 
     event_stream.authorize_always_prompt(title, context, cx)
-}
-
-/// Checks whether a path escapes the project via symlink, without creating
-/// an authorization task. Useful for pre-filtering paths before settings checks.
-pub fn path_has_symlink_escape(
-    project: &Project,
-    path: impl AsRef<Path>,
-    canonical_worktree_roots: &[PathBuf],
-    cx: &App,
-) -> bool {
-    matches!(
-        resolve_project_path(project, path, canonical_worktree_roots, cx),
-        Ok(ResolvedProjectPath::SymlinkEscape { .. })
-    )
 }
 
 /// Collects symlink escape info for a path without creating an authorization task.
@@ -378,10 +406,16 @@ pub fn collect_symlink_escapes<'a>(
 /// two sequential prompts for the same operation would degrade UX without
 /// meaningfully improving security, since the user must already approve the
 /// more specific symlink-escape prompt.
+///
+/// # Edits inside the project
+///
+/// A `confirm` default deliberately doesn't prompt for edits inside the
+/// project, because those are reviewed after the fact. An `always_confirm`
+/// pattern is an explicit request to prompt for a path, so it prompts inside
+/// the project too.
 pub fn authorize_file_edit(
     tool_name: &str,
     path: &Path,
-    display_description: &str,
     thread: &WeakEntity<Thread>,
     event_stream: &ToolCallEventStream,
     cx: &mut App,
@@ -395,18 +429,24 @@ pub fn authorize_file_edit(
         return Task::ready(Err(anyhow!("{}", reason)));
     }
 
+    let matches_always_confirm = path_matches_always_confirm(tool_name, &path_str, settings);
+
     let path_owned = path.to_path_buf();
-    let display_description = display_description.to_string();
+    let title = format!("Edit {}", util::markdown::MarkdownInlineCode(&path_str));
     let tool_name = tool_name.to_string();
     let thread = thread.clone();
     let event_stream = event_stream.clone();
 
-    // The local settings folder check is synchronous (pure path inspection),
-    // so we can handle this common case without spawning.
+    // The raw-path sensitivity checks are synchronous (pure path inspection).
+    // We still have to spawn anyway to resolve symlink escapes against the
+    // worktree, but we can short-circuit straight to the appropriate
+    // SensitiveSettingsKind on these fast paths and skip the async
+    // `sensitive_settings_kind` canonicalization step below.
     let local_settings_folder = paths::local_settings_folder_name();
     let is_local_settings = path.components().any(|component| {
-        component.as_os_str() == <_ as AsRef<OsStr>>::as_ref(&local_settings_folder)
+        component_matches_ignore_ascii_case(component.as_os_str(), local_settings_folder)
     });
+    let is_agents_skills = is_agents_skills_path(path);
 
     cx.spawn(async move |cx| {
         // Resolve the path and check for symlink escapes.
@@ -466,11 +506,26 @@ pub fn authorize_file_edit(
 
         let explicitly_allowed = matches!(decision, ToolPermissionDecision::Allow);
 
-        // Check sensitive settings asynchronously.
+        // Check sensitive settings asynchronously. Short-circuit on the
+        // raw-path fast paths to skip the canonicalization in
+        // `sensitive_settings_kind`; the slow path still runs for paths
+        // that don't trivially look sensitive, so `..` traversal and
+        // intra-project-symlink bypasses are still caught there.
         let settings_kind = if is_local_settings {
             Some(SensitiveSettingsKind::Local)
+        } else if is_agents_skills {
+            Some(SensitiveSettingsKind::AgentSkills)
         } else {
-            sensitive_settings_kind(&path_owned, fs.as_ref()).await
+            sensitive_settings_kind(&path_owned, &canonical_roots, fs.as_ref()).await
+        };
+        let settings_kind = match settings_kind {
+            Some(settings_kind) => Some(settings_kind),
+            None => {
+                let global_skill_files =
+                    cx.update(|cx| GlobalSkillFiles::for_project(&project_entity, cx));
+                let global_skill_path = global_skill_files.resolve_creatable(&path_owned, cx).await;
+                global_skill_settings_kind(global_skill_path.as_ref())
+            }
         };
 
         let is_sensitive = settings_kind.is_some();
@@ -486,7 +541,7 @@ pub fn authorize_file_edit(
                         vec![path_owned.to_string_lossy().to_string()],
                     );
                     event_stream.authorize_always_prompt(
-                        format!("{} (local settings)", display_description),
+                        format!("{title} (local settings)"),
                         context,
                         cx,
                     )
@@ -499,8 +554,19 @@ pub fn authorize_file_edit(
                         &tool_name,
                         vec![path_owned.to_string_lossy().to_string()],
                     );
+                    event_stream.authorize_always_prompt(format!("{title} (settings)"), context, cx)
+                });
+                return authorize.await;
+            }
+            Some(SensitiveSettingsKind::AgentSkills) => {
+                let authorize = cx.update(|cx| {
+                    let context = ToolPermissionContext::new(
+                        &tool_name,
+                        vec![path_owned.to_string_lossy().to_string()],
+                    )
+                    .for_agent_skills();
                     event_stream.authorize_always_prompt(
-                        format!("{} (settings)", display_description),
+                        format!("{title} (agent skills)"),
                         context,
                         cx,
                     )
@@ -508,6 +574,20 @@ pub fn authorize_file_edit(
                 return authorize.await;
             }
             None => {}
+        }
+
+        // Settings are not consulted again here because they are only
+        // evaluated against the raw path, which can miss a pattern that
+        // matched the normalized one.
+        if matches_always_confirm {
+            let authorize = cx.update(|cx| {
+                let context = ToolPermissionContext::new(
+                    &tool_name,
+                    vec![path_owned.to_string_lossy().to_string()],
+                );
+                event_stream.authorize_always_prompt(&title, context, cx)
+            });
+            return authorize.await;
         }
 
         match resolved {
@@ -518,10 +598,95 @@ pub fn authorize_file_edit(
                         &tool_name,
                         vec![path_owned.to_string_lossy().to_string()],
                     );
-                    event_stream.authorize(&display_description, context, cx)
+                    event_stream.authorize(&title, context, cx)
                 });
                 authorize.await
             }
+        }
+    })
+}
+
+/// The user's choice when prompted about how to handle unsaved changes
+/// in a buffer that the agent wants to edit or overwrite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyBufferDecision {
+    /// Save the buffer's pending edits to disk, then proceed.
+    /// (Edit-mode prompt only.)
+    Save,
+    /// Discard the buffer's pending edits (reload from disk), then proceed.
+    Discard,
+    /// Keep the buffer's pending edits and cancel the agent's operation.
+    /// (Overwrite-mode prompt only.)
+    Keep,
+}
+
+/// Which prompt to show when the agent encounters a dirty buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyBufferPromptKind {
+    /// The agent wants to apply targeted edits on top of the current
+    /// content. Offers Save (persist edits, then edit on top) vs Discard
+    /// (revert to disk, then edit).
+    Edit,
+    /// The agent wants to overwrite the file's entire contents. Offers
+    /// Keep (cancel the overwrite to preserve the user's work) vs
+    /// Discard (reload from disk and let the agent overwrite).
+    Overwrite,
+}
+
+/// Prompts the user about how to handle a dirty buffer that the agent
+/// wants to edit or overwrite. Returns the chosen action; the caller is
+/// responsible for actually performing the corresponding side effect
+/// (save / reload / cancel) before continuing.
+pub fn authorize_dirty_buffer(
+    kind: DirtyBufferPromptKind,
+    event_stream: &ToolCallEventStream,
+    cx: &mut App,
+) -> Task<Result<DirtyBufferDecision>> {
+    let (message, options) = match kind {
+        DirtyBufferPromptKind::Edit => (
+            "This file has unsaved changes. Do you want to save or discard them \
+             before the agent continues editing?"
+                .to_string(),
+            vec![
+                acp::PermissionOption::new(
+                    acp::PermissionOptionId::new("save"),
+                    "Save",
+                    acp::PermissionOptionKind::AllowOnce,
+                ),
+                acp::PermissionOption::new(
+                    acp::PermissionOptionId::new("discard"),
+                    "Discard",
+                    acp::PermissionOptionKind::RejectOnce,
+                ),
+            ],
+        ),
+        DirtyBufferPromptKind::Overwrite => (
+            "This file has unsaved changes and the agent wants to overwrite it.".to_string(),
+            vec![
+                acp::PermissionOption::new(
+                    acp::PermissionOptionId::new("discard"),
+                    "Overwrite",
+                    acp::PermissionOptionKind::AllowOnce,
+                ),
+                acp::PermissionOption::new(
+                    acp::PermissionOptionId::new("keep"),
+                    "Cancel",
+                    acp::PermissionOptionKind::RejectOnce,
+                ),
+            ],
+        ),
+    };
+
+    let prompt = event_stream.prompt_for_decision(None, Some(message), options, cx);
+    cx.spawn(async move |_cx| {
+        let option_id = prompt.await?;
+        match option_id.0.as_ref() {
+            "save" => Ok(DirtyBufferDecision::Save),
+            "discard" => Ok(DirtyBufferDecision::Discard),
+            "keep" => Ok(DirtyBufferDecision::Keep),
+            other => Err(anyhow!(
+                "Unexpected dirty-buffer decision option_id: {other}"
+            )),
         }
     })
 }
